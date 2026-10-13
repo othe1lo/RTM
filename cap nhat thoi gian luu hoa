@@ -1,0 +1,10 @@
+Select A.* , B.CuongDoLD_c, B.NSLuuHoa_c, B.TGLuuHoa_c, B.TGMayChay_c, B.TGThaoTac_c, B.TGThaoTacTrung_c
+from (
+Select 
+ t1.company, t1.jobnum, t1.Partnum, t1.revisionnum, t2.AssemblySeq, t2.OprSeq, t2.OpCode, t2.OpDesc
+from 
+erp.JobHead t1
+	 inner join JobOper t2 on t1.company=t2.company and t1.jobnum = t2.jobnum
+	 where t1.plant ='xn1'  and t1.jobclosed=0) A
+		inner join PartOpr B on A.PartNum = B.PartNum and A.RevisionNum = B.RevisionNum and A.OprSeq = B.OprSeq and A.OpCode = B.OpCode
+			 and (B.CuongDoLD_c+ B.NSLuuHoa_c+ B.TGLuuHoa_c+ B.TGMayChay_c+ B.TGThaoTac_c+ B.TGThaoTacTrung_c)>0
