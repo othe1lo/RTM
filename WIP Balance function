@@ -1,0 +1,379 @@
+// Kiểm tra tham số đầu vào
+if (!this.FromDate.HasValue || !this.ToDate.HasValue)
+{
+    throw new Ice.BLException("Vui lòng nhập đầy đủ Từ ngày (FromDate) và Đến ngày (ToDate).");
+}
+
+// Khởi tạo DataSet và DataTable đầu ra
+var ds = new System.Data.DataSet();
+var dt = new System.Data.DataTable("WIPSummary");
+dt.Columns.Add("Company", typeof(string));
+dt.Columns.Add("Plant", typeof(string));
+dt.Columns.Add("JobNum", typeof(string));
+dt.Columns.Add("PartNum", typeof(string));
+dt.Columns.Add("DauKy", typeof(decimal));
+dt.Columns.Add("PhatSinhTang_HoanThanh", typeof(decimal));
+dt.Columns.Add("PhatSinhGiam_NhapKho", typeof(decimal));
+dt.Columns.Add("CuoiKy", typeof(decimal));
+dt.Columns.Add("FromDate", typeof(DateTime));
+dt.Columns.Add("ToDate", typeof(DateTime));
+
+string company = Session.CompanyID;
+string plant = (PlantID ?? string.Empty).Trim();
+DateTime fromDate = this.FromDate.Value.Date;
+DateTime toDate = this.ToDate.Value.Date;
+DateTime minClosedDate = new DateTime(2026, 11, 1);
+
+// Bước 1: Gom trước dữ liệu Nhập kho (MFG-STK) theo Site và điều kiện Job Open hoặc ClosedDate >= 01/11/2026
+var rawReceipt = (from pt in Db.PartTran.With(LockHint.NoLock)
+                  join jh in Db.JobHead.With(LockHint.NoLock)
+                      on new { pt.Company, pt.JobNum }
+                      equals new { jh.Company, jh.JobNum }
+                  where pt.Company == company
+                     && (plant == "" || pt.Plant == plant)
+                      && (pt.TranType == "MFG-STK" || pt.TranType == "MFG-WIP")
+                     && pt.InventoryTrans == true
+                     && pt.JobNum != ""
+                     && pt.TranDate != null
+                     && pt.TranDate <= toDate
+                     && (!jh.JobClosed || (jh.JobClosed && jh.ClosedDate >= minClosedDate))
+                  group pt by new { pt.Company, pt.Plant, pt.JobNum, pt.PartNum } into g
+                  select new
+                  {
+                      g.Key.Company,
+                      g.Key.Plant,
+                      g.Key.JobNum,
+                      g.Key.PartNum,
+                      OpenReceipt = g.Sum(x => x.TranDate < fromDate ? x.TranQty : 0m),
+                      PeriodReceipt = g.Sum(x => (x.TranDate >= fromDate && x.TranDate <= toDate) ? x.TranQty : 0m)
+                  }).ToList();
+
+var receiptData = rawReceipt
+    .GroupBy(x => new
+    {
+        Company = (x.Company ?? string.Empty).Trim().ToUpper(),
+        Plant = (x.Plant ?? string.Empty).Trim().ToUpper(),
+        JobNum = (x.JobNum ?? string.Empty).Trim().ToUpper(),
+        PartNum = (x.PartNum ?? string.Empty).Trim().ToUpper()
+    })
+    .Select(g => new
+    {
+        g.Key.Company,
+        g.Key.Plant,
+        g.Key.JobNum,
+        g.Key.PartNum,
+        OpenReceipt = g.Sum(x => x.OpenReceipt),
+        PeriodReceipt = g.Sum(x => x.PeriodReceipt)
+    }).ToList();
+
+// Bước 2: Kéo trước toàn bộ LaborDtl (bao gồm cả LaborQty và ScrapQty) của Site hiện hành
+var rawLabor = (from ld in Db.LaborDtl.With(LockHint.NoLock)
+                join jh in Db.JobHead.With(LockHint.NoLock)
+                    on new { ld.Company, ld.JobNum }
+                    equals new { jh.Company, jh.JobNum }
+                where ld.Company == company
+                   && (plant == "" || jh.Plant == plant)
+                   && ld.AssemblySeq == 0
+                   && ld.PayrollDate != null
+                   && ld.PayrollDate <= toDate
+                   && (!jh.JobClosed || (jh.JobClosed && jh.ClosedDate >= minClosedDate))
+                group new { ld, jh } by new
+                {
+                    ld.Company,
+                    jh.Plant,
+                    ld.JobNum,
+                    jh.PartNum,
+                    ld.OprSeq
+                } into g
+                select new
+                {
+                    g.Key.Company,
+                    g.Key.Plant,
+                    g.Key.JobNum,
+                    g.Key.PartNum,
+                    g.Key.OprSeq,
+                    OpenCompleted = g.Sum(x => x.ld.PayrollDate < fromDate ? x.ld.LaborQty : 0m),
+                    PeriodCompleted = g.Sum(x => (x.ld.PayrollDate >= fromDate && x.ld.PayrollDate <= toDate) ? x.ld.LaborQty : 0m),
+                    OpenScrap = g.Sum(x => x.ld.PayrollDate < fromDate ? x.ld.ScrapQty : 0m),
+                    PeriodScrap = g.Sum(x => (x.ld.PayrollDate >= fromDate && x.ld.PayrollDate <= toDate) ? x.ld.ScrapQty : 0m)
+                }).ToList();
+
+// Lấy danh sách các JobNum thực sự có phát sinh sản lượng/scrap để lọc bảng JobOper
+var activeJobNums = rawLabor
+    .Select(x => (x.JobNum ?? string.Empty).Trim().ToUpper())
+    .Distinct()
+    .ToHashSet();
+
+// Bước 3: Lấy cấu hình công đoạn (CHỈ cho các Job nằm trong activeJobNums)
+var activeJobOpers = new List<(string JobNum, int OprSeq, bool IsFinalOpr, bool IsLH)>();
+var jobChunks = activeJobNums
+    .Select((job, idx) => new { job, idx })
+    .GroupBy(x => x.idx / 1000)
+    .Select(g => g.Select(x => x.job).ToList());
+
+foreach (var chunk in jobChunks)
+{
+    var chunkOpers = (from jo in Db.JobOper.With(LockHint.NoLock)
+                      join ja in Db.JobAsmbl.With(LockHint.NoLock)
+                          on new { jo.Company, jo.JobNum, jo.AssemblySeq }
+                          equals new { ja.Company, ja.JobNum, ja.AssemblySeq }
+                      join op in Db.OpMaster.With(LockHint.NoLock)
+                          on new { jo.Company, jo.OpCode }
+                          equals new { op.Company, op.OpCode } into opGroup
+                      from op in opGroup.DefaultIfEmpty()
+                      where jo.Company == company
+                         && jo.AssemblySeq == 0
+                         && chunk.Contains(jo.JobNum)
+                      select new
+                      {
+                          jo.JobNum,
+                          jo.OprSeq,
+                          IsFinalOpr = (jo.OprSeq == ja.FinalOpr),
+                          IsLH = (op != null && op.AnalysisCode == "LH")
+                      }).ToList();
+
+    foreach (var item in chunkOpers)
+    {
+        activeJobOpers.Add((item.JobNum, item.OprSeq, item.IsFinalOpr, item.IsLH));
+    }
+}
+
+// Bước 4: Xác định công đoạn mục tiêu tính hoàn thành VÀ danh sách công đoạn sau LH cần trừ Scrap
+var targetOprByJob = activeJobOpers
+    .GroupBy(x => (x.JobNum ?? string.Empty).Trim().ToUpper())
+    .ToDictionary(
+        g => g.Key,
+        g =>
+        {
+            // Ưu tiên 1: Lưu hóa (LH) -> Lấy sản lượng tại LH và trừ Scrap của các công đoạn nằm sau LH (OprSeq > maxLhOpr)
+            var lhOprs = g.Where(x => x.IsLH).Select(x => x.OprSeq).Distinct().ToHashSet();
+            if (lhOprs.Count > 0)
+            {
+                int maxLhOpr = lhOprs.Max();
+                var postLhOprs = g.Where(x => x.OprSeq > maxLhOpr)
+                                  .Select(x => x.OprSeq)
+                                  .Distinct()
+                                  .ToHashSet();
+                return (TargetOprs: lhOprs, ScrapOprs: postLhOprs);
+            }
+
+            // Ưu tiên 2: FinalOpr (JobAsmbl) -> Không trừ Scrap
+            var finalOprs = g.Where(x => x.IsFinalOpr).Select(x => x.OprSeq).Distinct().ToHashSet();
+            if (finalOprs.Count > 0)
+            {
+                return (TargetOprs: finalOprs, ScrapOprs: new HashSet<int>());
+            }
+
+            // Ưu tiên 3: Công đoạn cuối cùng MAX(OprSeq) -> Không trừ Scrap
+            int lastOprSeq = g.Max(x => x.OprSeq);
+            return (TargetOprs: new HashSet<int> { lastOprSeq }, ScrapOprs: new HashSet<int>());
+        }
+    );
+
+// Tính tổng sản lượng hoàn thành sau khi đã trừ Scrap các công đoạn sau LH
+var laborData = rawLabor
+    .Select(x =>
+    {
+        string normJob = (x.JobNum ?? string.Empty).Trim().ToUpper();
+        if (!targetOprByJob.TryGetValue(normJob, out var rules))
+        {
+            return null;
+        }
+
+        bool isTarget = rules.TargetOprs.Contains(x.OprSeq);
+        bool isPostLhScrap = rules.ScrapOprs.Contains(x.OprSeq);
+
+        if (!isTarget && !isPostLhScrap)
+        {
+            return null;
+        }
+
+        return new
+        {
+            Company = (x.Company ?? string.Empty).Trim().ToUpper(),
+            Plant = (x.Plant ?? string.Empty).Trim().ToUpper(),
+            JobNum = normJob,
+            PartNum = (x.PartNum ?? string.Empty).Trim().ToUpper(),
+            NetOpenCompleted = (isTarget ? x.OpenCompleted : 0m) - (isPostLhScrap ? x.OpenScrap : 0m),
+            NetPeriodCompleted = (isTarget ? x.PeriodCompleted : 0m) - (isPostLhScrap ? x.PeriodScrap : 0m)
+        };
+    })
+    .Where(x => x != null)
+    .GroupBy(x => new
+    {
+        x.Company,
+        x.Plant,
+        x.JobNum,
+        x.PartNum
+    })
+    .Select(g => new
+    {
+        g.Key.Company,
+        g.Key.Plant,
+        g.Key.JobNum,
+        g.Key.PartNum,
+        OpenCompleted = g.Sum(x => x.NetOpenCompleted),
+        PeriodCompleted = g.Sum(x => x.NetPeriodCompleted)
+    }).ToList();
+
+// Bước 5: Gộp dữ liệu (FULL OUTER JOIN) theo khóa kép JobNum + PartNum
+var allJobKeys = laborData.Select(x => new { x.Company, x.Plant, x.JobNum, x.PartNum })
+    .Union(receiptData.Select(x => new { x.Company, x.Plant, x.JobNum, x.PartNum }))
+    .Distinct()
+    .OrderBy(x => x.JobNum)
+    .ThenBy(x => x.PartNum);
+
+var laborDict = laborData.ToDictionary(x => $"{x.JobNum}|{x.PartNum}", x => x);
+var receiptDict = receiptData.ToDictionary(x => $"{x.JobNum}|{x.PartNum}", x => x);
+
+foreach (var key in allJobKeys)
+{
+    string dictKey = $"{key.JobNum}|{key.PartNum}";
+    laborDict.TryGetValue(dictKey, out var lItem);
+    receiptDict.TryGetValue(dictKey, out var rItem);
+
+    decimal openIn = lItem?.OpenCompleted ?? 0m;
+    decimal periodIn = lItem?.PeriodCompleted ?? 0m;
+    decimal openOut = rItem?.OpenReceipt ?? 0m;
+    decimal periodOut = rItem?.PeriodReceipt ?? 0m;
+
+    decimal dauKy = openIn - openOut;
+    decimal cuoiKy = dauKy + periodIn - periodOut;
+
+    if (dauKy != 0m || periodIn != 0m || periodOut != 0m)
+    {
+        dt.Rows.Add(
+            key.Company,
+            key.Plant,
+            key.JobNum,
+            key.PartNum,
+            dauKy,
+            periodIn,
+            periodOut,
+            cuoiKy,
+            fromDate,
+            toDate
+        );
+    }
+}
+
+ds.Tables.Add(dt);
+
+// Bước 6: Lấy tồn kho hiện tại theo Site (Plant) và PartNum tại các kho có mã LIKE '%TP%'
+// Quét trực tiếp PartWhse + Warehse để lấy cả những Part không có WIP nhưng đang có tồn kho ở kho TP
+var rawWhse = (from pw in Db.PartWhse.With(LockHint.NoLock)
+               join wh in Db.Warehse.With(LockHint.NoLock)
+                   on new { pw.Company, pw.WarehouseCode }
+                   equals new { wh.Company, wh.WarehouseCode }
+               where pw.Company == company
+                  && (plant == "" || wh.Plant == plant)
+                  && wh.WarehouseCode.Contains("-TP") // Điều kiện mã kho LIKE '%TP%'
+                  && pw.OnHandQty != 0m
+               group new { pw, wh } by new
+               {
+                   pw.Company,
+                   wh.Plant,
+                   pw.PartNum
+               } into g
+               select new
+               {
+                   g.Key.Company,
+                   g.Key.Plant,
+                   g.Key.PartNum,
+                   OnHandQty = g.Sum(x => x.pw.OnHandQty)
+               }).ToList();
+
+var whseData = rawWhse
+    .GroupBy(x => new
+    {
+        Company = (x.Company ?? string.Empty).Trim().ToUpper(),
+        Plant = (x.Plant ?? string.Empty).Trim().ToUpper(),
+        PartNum = (x.PartNum ?? string.Empty).Trim().ToUpper()
+    })
+    .Select(g => new
+    {
+        g.Key.Company,
+        g.Key.Plant,
+        g.Key.PartNum,
+        OnHandQty = g.Sum(x => x.OnHandQty)
+    })
+    .Where(x => x.OnHandQty != 0m)
+    .ToList();
+
+// Gom nhóm WIP chi tiết (dt) theo khóa (Company, Plant, PartNum)
+var wipPartData = dt.Rows.Cast<System.Data.DataRow>()
+    .GroupBy(r => new
+    {
+        Company = (r["Company"]?.ToString() ?? string.Empty).Trim().ToUpper(),
+        Plant = (r["Plant"]?.ToString() ?? string.Empty).Trim().ToUpper(),
+        PartNum = (r["PartNum"]?.ToString() ?? string.Empty).Trim().ToUpper()
+    })
+    .Select(g => new
+    {
+        g.Key.Company,
+        g.Key.Plant,
+        g.Key.PartNum,
+        DauKy = g.Sum(x => Convert.ToDecimal(x["DauKy"])),
+        PhatSinhTang_HoanThanh = g.Sum(x => Convert.ToDecimal(x["PhatSinhTang_HoanThanh"])),
+        PhatSinhGiam_NhapKho = g.Sum(x => Convert.ToDecimal(x["PhatSinhGiam_NhapKho"])),
+        CuoiKy = g.Sum(x => Convert.ToDecimal(x["CuoiKy"]))
+    }).ToList();
+
+// FULL OUTER JOIN giữa danh sách Part có WIP và danh sách Part có Tồn kho ở kho TP
+var allPartKeys = wipPartData.Select(x => new { x.Company, x.Plant, x.PartNum })
+    .Union(whseData.Select(x => new { x.Company, x.Plant, x.PartNum }))
+    .Distinct()
+    .OrderBy(x => x.Plant)
+    .ThenBy(x => x.PartNum);
+
+var wipPartDict = wipPartData.ToDictionary(x => $"{x.Company}|{x.Plant}|{x.PartNum}", x => x);
+var whsePartDict = whseData.ToDictionary(x => $"{x.Company}|{x.Plant}|{x.PartNum}", x => x);
+
+// Tạo bảng tổng hợp theo PartNum bổ sung cột TonKho (kho LIKE '%TP%') và TongCong
+var dtPart = new System.Data.DataTable("WIPByPart");
+dtPart.Columns.Add("Company", typeof(string));
+dtPart.Columns.Add("Plant", typeof(string));
+dtPart.Columns.Add("PartNum", typeof(string));
+dtPart.Columns.Add("DauKy", typeof(decimal));
+dtPart.Columns.Add("PhatSinhTang_HoanThanh", typeof(decimal));
+dtPart.Columns.Add("PhatSinhGiam_NhapKho", typeof(decimal));
+dtPart.Columns.Add("CuoiKy", typeof(decimal));
+dtPart.Columns.Add("TonKho", typeof(decimal));
+dtPart.Columns.Add("TongCong", typeof(decimal));
+dtPart.Columns.Add("FromDate", typeof(DateTime));
+dtPart.Columns.Add("ToDate", typeof(DateTime));
+
+foreach (var key in allPartKeys)
+{
+    string dictKey = $"{key.Company}|{key.Plant}|{key.PartNum}";
+    wipPartDict.TryGetValue(dictKey, out var wItem);
+    whsePartDict.TryGetValue(dictKey, out var invItem);
+
+    decimal dauKy = wItem?.DauKy ?? 0m;
+    decimal phatSinhTang = wItem?.PhatSinhTang_HoanThanh ?? 0m;
+    decimal phatSinhGiam = wItem?.PhatSinhGiam_NhapKho ?? 0m;
+    decimal cuoiKy = wItem?.CuoiKy ?? 0m;
+    decimal tonKho = invItem?.OnHandQty ?? 0m;
+    decimal tongCong = cuoiKy + tonKho;
+
+    // Chỉ xuất hiện những Part có ít nhất 1 chỉ tiêu WIP hoặc Tồn kho TP khác 0
+    if (dauKy != 0m || phatSinhTang != 0m || phatSinhGiam != 0m || cuoiKy != 0m || tonKho != 0m)
+    {
+        dtPart.Rows.Add(
+            key.Company,
+            key.Plant,
+            key.PartNum,
+            dauKy,
+            phatSinhTang,
+            phatSinhGiam,
+            cuoiKy,
+            tonKho,
+            tongCong,
+            fromDate,
+            toDate
+        );
+    }
+}
+
+ds.Tables.Add(dtPart);
+this.ResultTable = ds;
